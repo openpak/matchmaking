@@ -4,6 +4,7 @@ package service
 
 import (
 	"context"
+	"github.com/openpak/matchmaking/internal/fairplay"
 	"log/slog"
 	"strings"
 	"time"
@@ -16,6 +17,11 @@ import (
 type Service struct {
 	Store *store.Store
 	Hub   *hub.Hub
+}
+
+func denied(ctx context.Context, account string) bool {
+	d, _ := fairplay.Check(ctx, fairplay.Request{Account: strings.ToLower(account), Kind: "matchmaking"})
+	return d.Restricted
 }
 
 func now() int64 { return time.Now().UnixMilli() }
@@ -33,6 +39,9 @@ func (s *Service) emit(t pb.EventType, sess *pb.Session, subject string, no uint
 }
 
 func (s *Service) Create(ctx context.Context, r *pb.CreateSessionRequest) (*pb.SessionResponse, error) {
+	if denied(ctx, r.GetCreator()) {
+		return nil, store.ErrClosed
+	}
 	sess, err := s.Store.Create(ctx, r)
 	if err != nil {
 		return nil, err
@@ -66,9 +75,19 @@ func (s *Service) CreateOrJoin(ctx context.Context, r *pb.CreateSessionRequest) 
 }
 
 func (s *Service) Join(ctx context.Context, r *pb.JoinSessionRequest) (*pb.SessionResponse, error) {
+	if denied(ctx, r.GetAccountId()) {
+		return nil, store.ErrClosed
+	}
 	sess, no, err := s.Store.Join(ctx, r)
 	if err != nil {
 		return nil, err
+	}
+	if fairplay.Enabled() && len(sess.GetMembers()) >= 2 {
+		q := fairplay.Request{Op: "match", Session: sess.GetId(), Title: sess.GetTitle().GetTitle()}
+		for _, p := range sess.GetMembers() {
+			q.Players = append(q.Players, fairplay.Player{Account: strings.ToLower(p.GetAccountId()), Name: p.GetDisplayName()})
+		}
+		fairplay.Check(ctx, q)
 	}
 	// A repeat join returns the old record; announce only a real change (revision moved).
 	s.emit(pb.EventType_EVENT_TYPE_MEMBER_JOINED, sess, strings.ToLower(r.GetAccountId()), no, "", members(sess))

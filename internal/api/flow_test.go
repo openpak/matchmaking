@@ -283,3 +283,22 @@ func TestFlow(t *testing.T) {
 		t.Fatalf("erased account must leave nothing: %d %v", n, err)
 	}
 }
+
+func TestFairPlayRestrictions(t *testing.T) {
+	e := setup(t)
+	remote := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { w.Write([]byte(`{"Restricted":true}`)) }))
+	defer remote.Close()
+	ctx := kctx()
+	session, err := e.c.CreateSession(ctx, &pb.CreateSessionRequest{Title: terraria, Creator: alice, MaxMembers: 3})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("FAIRPLAY_URL", remote.URL)
+	t.Setenv("FAIRPLAY_INGEST_KEY", "key")
+	if _, err = e.c.JoinSession(ctx, &pb.JoinSessionRequest{SessionId: session.Session.Id, AccountId: bob}); err == nil {
+		t.Fatal("restricted join succeeded")
+	}
+	if _, err = e.c.CreateSession(ctx, &pb.CreateSessionRequest{Title: terraria, Creator: bob, MaxMembers: 3}); err == nil {
+		t.Fatal("restricted create succeeded")
+	}
+}
