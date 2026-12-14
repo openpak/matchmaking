@@ -1,5 +1,9 @@
 # Changelog
 
+## v0.2.1 — 2026-12-14
+
+- Handle termination during service restarts. Allow active requests up to six seconds to finish. Long-lived connections can close at the deadline.
+
 ## v0.1.2
 
 Ports moved to block 20250 (20240 is shop-core).

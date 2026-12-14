@@ -33,3 +33,9 @@ never bodies, keys, secrets, attributes or addresses.
 `DELETE /internal/accounts/{account}/data` with `Authorization: Bearer $ACCOUNT_ERASE_KEY` (the shared finaliser key; `X-Internal-Key` also works) makes the account leave every
 session it is in (owners migrate or rooms end) and returns `{"deleted":n}`. Production: add `matchmaking=http://openpak-matchmaking:20250` to the website's
 `ERASURE_SERVICES` (`20-erase.conf` drop-in) and `ACCOUNT_ERASE_KEY` to this service's environment. A repeat is a 200 with 0.
+
+## Process termination
+
+Send `SIGTERM` or `SIGINT` and allow at least ten seconds before forcing a stop.
+Allow active requests up to six seconds to finish. Long-lived connections can close at the deadline.
+Check the service logs before retrying interrupted writes.
