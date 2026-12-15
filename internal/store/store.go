@@ -55,7 +55,27 @@ var titleRe = regexp.MustCompile(`^[A-Za-z0-9_.:-]{1,64}$`)
 var uuidRe = regexp.MustCompile(`^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$`)
 
 type Store struct {
-	DB *pgxpool.Pool
+	DB    *pgxpool.Pool
+	txFn  func(context.Context, func(txQuerier) error) error
+	qryFn func() dbQuerier
+}
+
+type txQuerier interface {
+	QueryRow(context.Context, string, ...any) pgx.Row
+	Query(context.Context, string, ...any) (pgx.Rows, error)
+	Exec(context.Context, string, ...any) (pgconn.CommandTag, error)
+}
+
+type dbQuerier interface {
+	QueryRow(context.Context, string, ...any) pgx.Row
+	Query(context.Context, string, ...any) (pgx.Rows, error)
+}
+
+func (s *Store) db() dbQuerier {
+	if s.qryFn != nil {
+		return s.qryFn()
+	}
+	return s.DB
 }
 
 const schema = `
@@ -241,7 +261,7 @@ func scanSession(r pgx.Row) (*srow, error) {
 	return &x, err
 }
 
-type tx = pgx.Tx
+type tx = txQuerier
 
 func lockSession(ctx context.Context, t tx, id string) (*srow, error) {
 	if !uuidRe.MatchString(id) {
@@ -343,6 +363,9 @@ func isUnique(err error) bool {
 }
 
 func (s *Store) inTx(ctx context.Context, f func(t tx) error) error {
+	if s.txFn != nil {
+		return s.txFn(ctx, f)
+	}
 	t, err := s.DB.BeginTx(ctx, pgx.TxOptions{})
 	if err != nil {
 		return err
@@ -525,18 +548,43 @@ func (s *Store) Leave(ctx context.Context, sid, account string) (*LeaveResult, e
 	res := &LeaveResult{}
 	acct := lower(account)
 	err := s.inTx(ctx, func(t tx) error {
-		return s.leaveTx(ctx, t, sid, acct, res)
+		return s.leaveTx(ctx, t, sid, acct, "", res)
 	})
 	return res, err
 }
 
-func (s *Store) leaveTx(ctx context.Context, t tx, sid, acct string, res *LeaveResult) error {
+// Kick removes account from sid only if actor is the current session owner under the session row lock.
+func (s *Store) Kick(ctx context.Context, sid, account, actor string) (*LeaveResult, error) {
+	act := lower(actor)
+	if act == "" {
+		return nil, ErrNotOwner
+	}
+	res := &LeaveResult{}
+	acct := lower(account)
+	err := s.inTx(ctx, func(t tx) error {
+		return s.leaveTx(ctx, t, sid, acct, act, res)
+	})
+	return res, err
+}
+
+func (s *Store) leaveTx(ctx context.Context, t tx, sid, acct, requireOwner string, res *LeaveResult) error {
 	x, err := lockSession(ctx, t, sid)
 	if errors.Is(err, ErrNotFound) {
+		if requireOwner != "" {
+			return ErrNotFound
+		}
 		return nil
 	}
 	if err != nil {
 		return err
+	}
+	if requireOwner != "" {
+		if x.owner != requireOwner {
+			return ErrNotOwner
+		}
+		if acct == requireOwner {
+			return ErrInvalid
+		}
 	}
 	ms, err := loadMembers(ctx, t, x.id)
 	if err != nil {
@@ -552,6 +600,9 @@ func (s *Store) leaveTx(ctx context.Context, t tx, sid, acct string, res *LeaveR
 		}
 	}
 	if gone == nil {
+		if requireOwner != "" {
+			res.Session = x.pb(ms, "*")
+		}
 		return nil
 	}
 	res.Left, res.MemberNo, res.Account = true, gone.MemberNo, acct
@@ -851,7 +902,37 @@ func (s *Store) Erase(ctx context.Context, account string) ([]*LeaveResult, []st
 	return out, done, nil
 }
 
-// Search lists sessions matching the request. Members are omitted; $members is the count.
+type searchMemberSummary struct {
+	MemberNo  uint32         `json:"member_no"`
+	AccountID string         `json:"account_id"`
+	Network   string         `json:"network"`
+	Endpoints []endpointJSON `json:"endpoints"`
+}
+
+func searchMembers(ms []searchMemberSummary, owner string) []*pb.Member {
+	if len(ms) == 0 {
+		return nil
+	}
+	out := make([]*pb.Member, 0, len(ms))
+	for _, m := range ms {
+		var eps []*pb.Endpoint
+		for _, e := range m.Endpoints {
+			if e.N > 0 {
+				eps = append(eps, &pb.Endpoint{Kind: e.K, NatType: e.N})
+			}
+		}
+		out = append(out, &pb.Member{
+			MemberNo:  m.MemberNo,
+			AccountId: m.AccountID,
+			IsOwner:   m.AccountID == owner,
+			Network:   m.Network,
+			Endpoints: eps,
+		})
+	}
+	return out
+}
+
+// Search lists sessions matching the request. Member summaries include NAT types (no host/port or private data); $members is the count.
 func (s *Store) Search(ctx context.Context, r *pb.SearchSessionsRequest) ([]*pb.Session, int, error) {
 	title := r.GetTitle().GetTitle()
 	if !titleRe.MatchString(title) {
@@ -974,12 +1055,12 @@ func (s *Store) Search(ctx context.Context, r *pb.SearchSessionsRequest) ([]*pb.
 	}
 	cond := strings.Join(where, " AND ")
 	var hits int
-	if err := s.DB.QueryRow(ctx, `SELECT count(*) FROM sessions s WHERE `+cond, args...).Scan(&hits); err != nil {
+	if err := s.db().QueryRow(ctx, `SELECT count(*) FROM sessions s WHERE `+cond, args...).Scan(&hits); err != nil {
 		return nil, 0, err
 	}
-	q := `SELECT ` + prefixCols("s.") + `, (SELECT count(*) FROM members m WHERE m.session_id=s.id) FROM sessions s WHERE ` + cond +
+	q := `SELECT ` + prefixCols("s.") + `, COALESCE((SELECT jsonb_agg(jsonb_build_object('member_no', m.member_no, 'account_id', m.account_id::text, 'network', m.network, 'endpoints', m.endpoints) ORDER BY m.member_no) FROM members m WHERE m.session_id=s.id), '[]'::jsonb) FROM sessions s WHERE ` + cond +
 		` ORDER BY ` + order + ` ` + dir + `, s.id LIMIT ` + arg(limit) + ` OFFSET ` + arg(int(r.GetOffset()))
-	rows, err := s.DB.Query(ctx, q, args...)
+	rows, err := s.db().Query(ctx, q, args...)
 	if err != nil {
 		return nil, 0, err
 	}
@@ -987,14 +1068,15 @@ func (s *Store) Search(ctx context.Context, r *pb.SearchSessionsRequest) ([]*pb.
 	var out []*pb.Session
 	for rows.Next() {
 		var x srow
-		var cnt int
-		if err := rows.Scan(&x.id, &x.title, &x.network, &x.kind, &x.parent, &x.unique, &x.owner, &x.max, &x.open, &x.hidden, &x.netOnly, &x.migrate, &x.secret, &x.attrs, &x.data, &x.nextNo, &x.ttl, &x.rev, &x.created, &x.updated, &cnt); err != nil {
+		var ms []searchMemberSummary
+		if err := rows.Scan(&x.id, &x.title, &x.network, &x.kind, &x.parent, &x.unique, &x.owner, &x.max, &x.open, &x.hidden, &x.netOnly, &x.migrate, &x.secret, &x.attrs, &x.data, &x.nextNo, &x.ttl, &x.rev, &x.created, &x.updated, &ms); err != nil {
 			return nil, 0, err
 		}
 		ss := x.pb(nil, lower(r.GetViewer()))
 		ss.Data = nil
 		ss.Attrs = mapToAttrs(x.attrs, true)
-		ss.Attrs = append(ss.Attrs, &pb.Attr{Name: "$members", Type: pb.AttrType_ATTR_TYPE_INT, IntValue: int64(cnt), Searchable: true})
+		ss.Attrs = append(ss.Attrs, &pb.Attr{Name: "$members", Type: pb.AttrType_ATTR_TYPE_INT, IntValue: int64(len(ms)), Searchable: true})
+		ss.Members = searchMembers(ms, x.owner)
 		out = append(out, ss)
 	}
 	return out, hits, rows.Err()

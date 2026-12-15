@@ -36,7 +36,7 @@ restart drops the streams and loses nothing, adapters reconnect and `GetSession`
 | `JoinSession` | add a member. A repeat join returns the existing record. `FailedPrecondition` closed or wrong network, `ResourceExhausted` full, `PermissionDenied` wrong secret, `allow_closed` for invited players |
 | `LeaveSession` | idempotent. A room ends with its owner unless `migrate_owner` (then the oldest member takes over); a lobby ends when empty |
 | `GetSession` | members see everything; others only searchable attributes, no blob, no endpoints |
-| `SearchSessions` | filters over searchable attributes and built-ins `$members $max_members $created $kind $unique_key $owner`; ops `eq ne gt ge lt le prefix`; sort by attribute or built-in; paging (default 20, max 100); `hits` before paging; closed rooms hidden unless `include_closed`; `only_with_free_slots`; `owners[]` for friend search; `networks[]` |
+| `SearchSessions` | filters over searchable attributes and built-ins `$members $max_members $created $kind $unique_key $owner`; ops `eq ne gt ge lt le prefix`; sort by attribute or built-in; paging (default 20, max 100); `hits` before paging; closed rooms hidden unless `include_closed`; `only_with_free_slots`; `owners[]` for friend search; `networks[]`; includes sanitized member NAT summaries (no addresses, ports, or blobs) alongside `$members` |
 | `UpdateSession` | owner only. Attributes, blob, open, hidden, max_members; `expect_revision` for optimistic updates |
 | `UpdateMember`, `SetEndpoints` | the member itself (or the owner for `UpdateMember`) |
 | `KickMember`, `SetOwner` | owner only |

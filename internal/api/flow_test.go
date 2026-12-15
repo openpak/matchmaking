@@ -149,6 +149,13 @@ func TestFlow(t *testing.T) {
 	if err != nil || sr.Hits != 2 {
 		t.Fatalf("search all: %v %+v", err, sr)
 	}
+	for _, s := range sr.Sessions {
+		if s.Id == sid {
+			if len(s.Members) != 2 || len(s.Members[1].Endpoints) != 1 || s.Members[1].Endpoints[0].NatType != 2 || s.Members[1].Endpoints[0].Host != "" || s.Members[1].Endpoints[0].Port != 0 {
+				t.Fatalf("search NAT summary: %+v", s.Members)
+			}
+		}
+	}
 	sr, _ = e.c.SearchSessions(ctx, &pb.SearchSessionsRequest{Title: &pb.TitleRef{Network: "x360", Title: "terraria"}, Viewer: carol})
 	if sr.Hits != 1 || sr.Sessions[0].Id != sid {
 		t.Fatalf("network_only hidden from other networks: %+v", sr)

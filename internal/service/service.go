@@ -15,8 +15,9 @@ import (
 )
 
 type Service struct {
-	Store *store.Store
-	Hub   *hub.Hub
+	Store  *store.Store
+	Hub    *hub.Hub
+	kickFn func(ctx context.Context, sid, account, actor string) (*store.LeaveResult, error)
 }
 
 func denied(ctx context.Context, account string) bool {
@@ -127,21 +128,16 @@ func (s *Service) Leave(ctx context.Context, sid, account, reason string) (*pb.L
 }
 
 func (s *Service) Kick(ctx context.Context, sid, account, actor string) (*pb.SessionResponse, error) {
-	sess, err := s.Store.Get(ctx, sid, "*")
+	kick := s.kickFn
+	if kick == nil {
+		kick = s.Store.Kick
+	}
+	res, err := kick(ctx, sid, account, actor)
 	if err != nil {
 		return nil, err
 	}
-	if !strings.EqualFold(sess.GetOwnerId(), actor) {
-		return nil, store.ErrNotOwner
-	}
-	if strings.EqualFold(account, actor) {
-		return nil, store.ErrInvalid
-	}
-	if _, err := s.Leave(ctx, sid, account, "kicked"); err != nil {
-		return nil, err
-	}
-	sess, err = s.Store.Get(ctx, sid, "*")
-	return &pb.SessionResponse{Session: sess}, err
+	s.announceLeave(res, sid, strings.ToLower(account), "kicked")
+	return &pb.SessionResponse{Session: res.Session}, nil
 }
 
 func (s *Service) UpdateSession(ctx context.Context, r *pb.UpdateSessionRequest) (*pb.SessionResponse, error) {
